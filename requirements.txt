@@ -4,3 +4,4 @@ edge-tts
 moviepy==1.0.3
 numpy
 imageio-ffmpeg
+Pillow==9.5.0
