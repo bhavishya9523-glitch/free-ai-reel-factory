@@ -267,7 +267,7 @@ def render(output, geojson_path):
                 fill=(150, 180, 200)
             )
 
-            writer.append_data(image)
+            writer.append_data(np.asarray(image.convert("RGB"), dtype=np.uint8))
 
             if frame_number % FPS == 0:
                 print(f"Rendering map: {int(progress * 100)}%")
