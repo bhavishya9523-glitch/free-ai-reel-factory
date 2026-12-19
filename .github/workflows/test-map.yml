@@ -1,0 +1,52 @@
+
+name: Test Meghalaya Map Renderer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render-map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests Pillow numpy imageio imageio-ffmpeg
+
+      - name: Render Meghalaya map
+        run: |
+          python pipeline/map_renderer.py --output output/meghalaya_map.mp4
+
+      - name: Check generated video
+        run: |
+          test -s output/meghalaya_map.mp4
+          ffprobe -v error \
+            -show_entries format=duration \
+            -of default=noprint_wrappers=1:nokey=1 \
+            output/meghalaya_map.mp4
+
+      - name: Upload map video
+        uses: actions/upload-artifact@v4
+        with:
+          name: meghalaya-map-test
+          path: output/meghalaya_map.mp4
+          if-no-files-found: error
+          retention-days: 3
