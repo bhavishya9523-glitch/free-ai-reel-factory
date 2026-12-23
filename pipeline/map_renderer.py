@@ -4,21 +4,22 @@ import json
 import math
 import os
 from pathlib import Path
+from io import BytesIO
 
 import requests
 import numpy as np
 import imageio.v2 as imageio
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter
 
 
-# ==========================================
-# BHAVISHYA VLOGS - MEGHALAYA MAP RENDERER
-# ==========================================
+# ==================================================
+# BHAVISHYA VLOGS - CINEMATIC SATELLITE MAP ENGINE
+# ==================================================
 
 WIDTH = 1080
 HEIGHT = 1920
 FPS = 30
-DURATION = 4
+DURATION = 8
 TOTAL_FRAMES = FPS * DURATION
 
 GEO_API = (
@@ -26,23 +27,36 @@ GEO_API = (
     "gbOpen/IND/ADM1/"
 )
 
-DEFAULT_GEOJSON = "data/geo/india_states.geojson"
+GEOJSON_PATH = Path("data/geo/india_states.geojson")
+TILE_CACHE = Path("data/geo/nasa_tiles")
 
-MIN_LON = 88.0
-MAX_LON = 94.5
-MIN_LAT = 24.0
-MAX_LAT = 28.5
+# Meghalaya and Northeast India
+MIN_LON = 87.0
+MAX_LON = 95.5
+MIN_LAT = 22.5
+MAX_LAT = 29.5
 
-BG = (7, 15, 30)
-STATE_FILL = (19, 37, 57)
-STATE_LINE = (75, 103, 130)
-HIGHLIGHT = (0, 220, 255)
-WHITE = (240, 248, 255)
+CENTER_LON = 91.37
+CENTER_LAT = 25.47
+
+# NASA GIBS Blue Marble
+ZOOM_LEVEL = 8
+TILE_SIZE = 256
+
+TILE_URL = (
+    "https://gibs.earthdata.nasa.gov/wmts/epsg3857/"
+    "best/BlueMarble_NextGeneration/default/"
+    "GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpeg"
+)
+
+BG = (5, 12, 25)
+CYAN = (0, 225, 255)
+WHITE = (245, 250, 255)
 
 
-# ==========================================
-# FONT
-# ==========================================
+# ==================================================
+# FONTS
+# ==================================================
 
 def get_font(size, bold=False):
 
@@ -57,96 +71,275 @@ def get_font(size, bold=False):
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
         ]
 
-    for font_path in candidates:
-        if os.path.exists(font_path):
-            return ImageFont.truetype(font_path, size=size)
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
 
     return ImageFont.load_default()
 
 
-# ==========================================
-# DOWNLOAD INDIA GEOJSON
-# ==========================================
+# ==================================================
+# DOWNLOAD GEOJSON
+# ==================================================
 
-def download_geojson(geojson_path):
+def download_geojson():
 
-    path = Path(geojson_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    GEOJSON_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
-    if path.exists():
+    if GEOJSON_PATH.exists():
+
         try:
-            with open(path, "r", encoding="utf-8") as file:
-                cached = json.load(file)
+            with open(GEOJSON_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
 
-            if (
-                cached.get("type") == "FeatureCollection"
-                and cached.get("features")
-            ):
-                print("Using cached India state boundaries.")
-                return cached
+            if data.get("features"):
+                print("Using cached India boundaries.")
+                return data
 
         except Exception:
-            print("Cached map data is invalid. Downloading again.")
-
-    headers = {
-        "User-Agent": "BhavishyaVlogs-ReelFactory/1.0"
-    }
+            print("Invalid cached GeoJSON. Downloading again.")
 
     print("Getting India state boundary metadata...")
+
+    headers = {
+        "User-Agent": "BhavishyaVlogs/1.0"
+    }
 
     response = requests.get(
         GEO_API,
         headers=headers,
         timeout=60
     )
+
     response.raise_for_status()
 
     metadata = response.json()
 
-    geo_url = metadata.get("simplifiedGeometryGeoJSON")
+    url = metadata.get("simplifiedGeometryGeoJSON")
 
-    if not geo_url:
+    if not url:
         raise RuntimeError(
-            "GeoBoundaries did not provide a GeoJSON download URL."
+            "GeoBoundaries download URL was not found."
         )
 
-    print("Downloading simplified state boundaries...")
+    print("Downloading India state boundaries...")
 
-    geo_response = requests.get(
-        geo_url,
+    response = requests.get(
+        url,
         headers=headers,
         timeout=120
     )
-    geo_response.raise_for_status()
 
-    geojson = geo_response.json()
+    response.raise_for_status()
 
-    if (
-        geojson.get("type") != "FeatureCollection"
-        or not geojson.get("features")
-    ):
-        raise RuntimeError(
-            "Downloaded India state GeoJSON is invalid."
-        )
+    data = response.json()
 
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(geojson, file)
+    if not data.get("features"):
+        raise RuntimeError("Invalid India GeoJSON.")
 
-    print("India state boundaries saved.")
-    return geojson
+    with open(GEOJSON_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+
+    print("GeoJSON downloaded successfully.")
+
+    return data
 
 
-# ==========================================
+# ==================================================
+# WEB MERCATOR COORDINATES
+# ==================================================
+
+def lon_to_tile_x(lon, zoom):
+
+    n = 2 ** zoom
+
+    return (lon + 180.0) / 360.0 * n
+
+
+def lat_to_tile_y(lat, zoom):
+
+    lat = max(
+        -85.05112878,
+        min(85.05112878, lat)
+    )
+
+    lat_rad = math.radians(lat)
+
+    n = 2 ** zoom
+
+    return (
+        1 - math.asinh(math.tan(lat_rad)) / math.pi
+    ) / 2 * n
+
+
+# ==================================================
+# DOWNLOAD NASA TILE
+# ==================================================
+
+def download_tile(x, y):
+
+    TILE_CACHE.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    path = TILE_CACHE / f"{ZOOM_LEVEL}_{x}_{y}.jpg"
+
+    if path.exists():
+
+        try:
+            return Image.open(path).convert("RGB")
+        except Exception:
+            path.unlink(missing_ok=True)
+
+    url = TILE_URL.format(
+        z=ZOOM_LEVEL,
+        x=x,
+        y=y
+    )
+
+    print(f"Downloading NASA tile: {x}/{y}")
+
+    headers = {
+        "User-Agent": "BhavishyaVlogs-ReelFactory/1.0"
+    }
+
+    last_error = None
+
+    for attempt in range(3):
+
+        try:
+            response = requests.get(
+                url,
+                headers=headers,
+                timeout=45
+            )
+
+            response.raise_for_status()
+
+            image = Image.open(
+                BytesIO(response.content)
+            ).convert("RGB")
+
+            image.save(path, quality=95)
+
+            return image
+
+        except Exception as error:
+
+            last_error = error
+
+            print(
+                f"Tile attempt {attempt + 1} failed: {error}"
+            )
+
+    raise RuntimeError(
+        f"NASA tile download failed for {x}/{y}: {last_error}"
+    )
+
+
+# ==================================================
+# BUILD SATELLITE MOSAIC
+# ==================================================
+
+def build_satellite_map():
+
+    print("Preparing NASA satellite imagery...")
+
+    left = math.floor(
+        lon_to_tile_x(MIN_LON, ZOOM_LEVEL)
+    )
+
+    right = math.floor(
+        lon_to_tile_x(MAX_LON, ZOOM_LEVEL)
+    )
+
+    top = math.floor(
+        lat_to_tile_y(MAX_LAT, ZOOM_LEVEL)
+    )
+
+    bottom = math.floor(
+        lat_to_tile_y(MIN_LAT, ZOOM_LEVEL)
+    )
+
+    columns = right - left + 1
+    rows = bottom - top + 1
+
+    mosaic = Image.new(
+        "RGB",
+        (
+            columns * TILE_SIZE,
+            rows * TILE_SIZE
+        ),
+        BG
+    )
+
+    for y in range(top, bottom + 1):
+
+        for x in range(left, right + 1):
+
+            tile = download_tile(x, y)
+
+            position = (
+                (x - left) * TILE_SIZE,
+                (y - top) * TILE_SIZE
+            )
+
+            mosaic.paste(
+                tile,
+                position
+            )
+
+    print(
+        f"Satellite mosaic ready: {mosaic.size}"
+    )
+
+    return mosaic, left, top
+
+
+# ==================================================
+# GEOJSON TO PIXEL
+# ==================================================
+
+def coordinate_to_pixel(
+    lon,
+    lat,
+    left,
+    top
+):
+
+    global_x = (
+        lon_to_tile_x(lon, ZOOM_LEVEL)
+        * TILE_SIZE
+    )
+
+    global_y = (
+        lat_to_tile_y(lat, ZOOM_LEVEL)
+        * TILE_SIZE
+    )
+
+    x = global_x - left * TILE_SIZE
+    y = global_y - top * TILE_SIZE
+
+    return int(x), int(y)
+
+
+# ==================================================
 # FIND MEGHALAYA
-# ==========================================
+# ==================================================
 
 def find_meghalaya(features):
 
     for feature in features:
 
-        properties = feature.get("properties", {})
+        properties = feature.get(
+            "properties", {}
+        )
 
-        possible_names = [
+        names = [
             properties.get("shapeName", ""),
             properties.get("name", ""),
             properties.get("NAME_1", ""),
@@ -154,40 +347,29 @@ def find_meghalaya(features):
         ]
 
         combined = " ".join(
-            str(name) for name in possible_names
+            str(name) for name in names
         ).lower()
 
         if "meghalaya" in combined:
             return feature
 
     raise RuntimeError(
-        "Meghalaya was not found in India state GeoJSON."
+        "Meghalaya was not found in GeoJSON."
     )
 
 
-# ==========================================
-# COORDINATE PROJECTION
-# ==========================================
+# ==================================================
+# DRAW GEOJSON POLYGONS
+# ==================================================
 
-def project(lon, lat, zoom=1.0):
-
-    usable_width = WIDTH * 0.88
-    usable_height = HEIGHT * 0.62
-
-    x = (lon - MIN_LON) / (MAX_LON - MIN_LON)
-    y = (MAX_LAT - lat) / (MAX_LAT - MIN_LAT)
-
-    px = WIDTH / 2 + (x - 0.5) * usable_width * zoom
-    py = HEIGHT * 0.49 + (y - 0.5) * usable_height * zoom
-
-    return int(px), int(py)
-
-
-# ==========================================
-# DRAW GEOJSON GEOMETRY
-# ==========================================
-
-def draw_ring(draw, ring, fill, outline, zoom):
+def draw_ring(
+    draw,
+    ring,
+    fill,
+    outline,
+    left,
+    top
+):
 
     points = []
 
@@ -196,12 +378,14 @@ def draw_ring(draw, ring, fill, outline, zoom):
         if len(coordinate) < 2:
             continue
 
-        lon = coordinate[0]
-        lat = coordinate[1]
-
-        points.append(
-            project(lon, lat, zoom)
+        point = coordinate_to_pixel(
+            coordinate[0],
+            coordinate[1],
+            left,
+            top
         )
+
+        points.append(point)
 
     if len(points) >= 3:
 
@@ -212,161 +396,318 @@ def draw_ring(draw, ring, fill, outline, zoom):
         )
 
 
-def draw_geometry(draw, geometry, fill, outline, zoom):
+def draw_geometry(
+    draw,
+    geometry,
+    fill,
+    outline,
+    left,
+    top
+):
 
     if not geometry:
         return
 
-    geometry_type = geometry.get("type")
+    kind = geometry.get("type")
     coordinates = geometry.get("coordinates", [])
 
-    if geometry_type == "Polygon":
+    if kind == "Polygon":
 
         for ring in coordinates:
+
             draw_ring(
                 draw,
                 ring,
                 fill,
                 outline,
-                zoom
+                left,
+                top
             )
 
-    elif geometry_type == "MultiPolygon":
+    elif kind == "MultiPolygon":
 
         for polygon in coordinates:
 
             for ring in polygon:
+
                 draw_ring(
                     draw,
                     ring,
                     fill,
                     outline,
-                    zoom
+                    left,
+                    top
                 )
 
 
-# ==========================================
-# BACKGROUND
-# ==========================================
+# ==================================================
+# BUILD CINEMATIC MAP
+# ==================================================
 
-def make_background():
+def build_map():
 
-    image = Image.new(
-        "RGB",
-        (WIDTH, HEIGHT),
-        BG
+    geojson = download_geojson()
+
+    features = geojson["features"]
+
+    meghalaya = find_meghalaya(features)
+
+    satellite, left, top = build_satellite_map()
+
+    # Improve satellite contrast
+    satellite = ImageEnhance.Contrast(
+        satellite
+    ).enhance(1.15)
+
+    satellite = ImageEnhance.Color(
+        satellite
+    ).enhance(1.18)
+
+    satellite = ImageEnhance.Brightness(
+        satellite
+    ).enhance(0.85)
+
+    # Dark cinematic overlay
+    overlay = Image.new(
+        "RGBA",
+        satellite.size,
+        (3, 12, 25, 65)
     )
 
-    draw = ImageDraw.Draw(image)
+    satellite = Image.alpha_composite(
+        satellite.convert("RGBA"),
+        overlay
+    ).convert("RGB")
 
-    for x in range(0, WIDTH, 90):
+    draw = ImageDraw.Draw(satellite)
 
-        draw.line(
-            (x, 0, x, HEIGHT),
-            fill=(12, 27, 45),
-            width=1
+    # State boundaries
+    for feature in features:
+
+        draw_geometry(
+            draw,
+            feature.get("geometry"),
+            None,
+            (210, 235, 245),
+            left,
+            top
         )
 
-    for y in range(0, HEIGHT, 90):
+    # Meghalaya highlight
+    highlight = Image.new(
+        "RGBA",
+        satellite.size,
+        (0, 0, 0, 0)
+    )
 
-        draw.line(
-            (0, y, WIDTH, y),
-            fill=(12, 27, 45),
-            width=1
-        )
+    highlight_draw = ImageDraw.Draw(highlight)
 
-    return image
+    draw_geometry(
+        highlight_draw,
+        meghalaya.get("geometry"),
+        (0, 205, 255, 105),
+        (0, 240, 255, 255),
+        left,
+        top
+    )
+
+    satellite = Image.alpha_composite(
+        satellite.convert("RGBA"),
+        highlight
+    ).convert("RGB")
+
+    print("Cinematic satellite map built.")
+
+    return satellite, left, top
 
 
-# ==========================================
-# TEXT
-# ==========================================
+# ==================================================
+# CAMERA CENTER
+# ==================================================
 
-def draw_text(
-    draw,
-    position,
-    text,
-    size,
-    fill,
-    bold=False
+def get_camera_center(left, top):
+
+    return coordinate_to_pixel(
+        CENTER_LON,
+        CENTER_LAT,
+        left,
+        top
+    )
+
+
+# ==================================================
+# CINEMATIC CAMERA FRAME
+# ==================================================
+
+def render_frame(
+    satellite,
+    left,
+    top,
+    frame_number
 ):
-
-    font = get_font(size, bold)
-
-    draw.text(
-        position,
-        text,
-        font=font,
-        fill=fill,
-        stroke_width=1,
-        stroke_fill=(0, 0, 0)
-    )
-
-
-# ==========================================
-# RENDER ONE FRAME
-# ==========================================
-
-def render_frame(features, meghalaya, frame_number):
 
     progress = frame_number / max(
         1,
         TOTAL_FRAMES - 1
     )
 
-    smooth = progress * progress * (
-        3 - 2 * progress
+    smooth = (
+        progress * progress
+        * (3 - 2 * progress)
     )
 
-    zoom = 1.0 + 0.10 * smooth
+    # Gradual zoom
+    zoom = 1.0 + 0.45 * smooth
 
-    image = make_background()
-    draw = ImageDraw.Draw(image)
+    center_x, center_y = get_camera_center(
+        left,
+        top
+    )
 
-    # Draw surrounding states
-    for feature in features:
+    crop_width = int(
+        satellite.width / zoom
+    )
 
-        properties = feature.get("properties", {})
+    crop_height = int(
+        satellite.height / zoom
+    )
 
-        state_name = str(
-            properties.get("shapeName")
-            or properties.get("name")
-            or ""
-        ).lower()
+    crop_width = min(
+        satellite.width,
+        max(100, crop_width)
+    )
 
-        if "meghalaya" in state_name:
-            continue
+    crop_height = min(
+        satellite.height,
+        max(100, crop_height)
+    )
 
-        draw_geometry(
-            draw,
-            feature.get("geometry"),
-            STATE_FILL,
-            STATE_LINE,
-            zoom
+    x1 = center_x - crop_width // 2
+    y1 = center_y - crop_height // 2
+
+    x1 = max(
+        0,
+        min(satellite.width - crop_width, x1)
+    )
+
+    y1 = max(
+        0,
+        min(satellite.height - crop_height, y1)
+    )
+
+    cropped = satellite.crop(
+        (
+            x1,
+            y1,
+            x1 + crop_width,
+            y1 + crop_height
         )
-
-    # Highlight Meghalaya
-    draw_geometry(
-        draw,
-        meghalaya.get("geometry"),
-        (0, 83, 112),
-        HIGHLIGHT,
-        zoom
     )
 
-    # Meghalaya location pin
-    pin_x, pin_y = project(
-        91.37,
-        25.47,
-        zoom
+    # Map presentation panel
+    map_image = cropped.resize(
+        (960, 1080),
+        Image.Resampling.LANCZOS
     )
 
-    pulse = 12 + int(
-        7 * abs(
-            math.sin(progress * math.pi * 5)
+    # Simulated 2.5D perspective
+    map_image = map_image.transform(
+        (960, 1080),
+        Image.Transform.AFFINE,
+        (1, 0, 0, 0, 1.12, 0),
+        resample=Image.Resampling.BICUBIC
+    )
+
+    # Soft cinematic edge treatment
+    map_image = ImageEnhance.Contrast(
+        map_image
+    ).enhance(1.08)
+
+    frame = Image.new(
+        "RGB",
+        (WIDTH, HEIGHT),
+        BG
+    )
+
+    # Header
+    draw = ImageDraw.Draw(frame)
+
+    font_small = get_font(28, True)
+    font_title = get_font(74, True)
+
+    draw.text(
+        (65, 105),
+        "BHAVISHYA VLOGS  /  EARTH DOCUMENTARY",
+        font=font_small,
+        fill=CYAN
+    )
+
+    draw.text(
+        (65, 170),
+        "MEGHALAYA",
+        font=font_title,
+        fill=WHITE
+    )
+
+    draw.text(
+        (68, 265),
+        "NORTHEAST INDIA",
+        font=get_font(30),
+        fill=(175, 205, 225)
+    )
+
+    # Map placement
+    map_x = 60
+    map_y = 390
+
+    frame.paste(
+        map_image,
+        (map_x, map_y)
+    )
+
+    # Location pin on map panel
+    pin_x = map_x + 480
+    pin_y = map_y + 510
+
+    pulse = 16 + int(
+        10 * abs(
+            math.sin(progress * math.pi * 6)
         )
     )
 
+    draw = ImageDraw.Draw(frame)
+
+    # Glow
+    glow = Image.new(
+        "RGBA",
+        (WIDTH, HEIGHT),
+        (0, 0, 0, 0)
+    )
+
+    glow_draw = ImageDraw.Draw(glow)
+
+    glow_draw.ellipse(
+        (
+            pin_x - pulse * 3,
+            pin_y - pulse * 3,
+            pin_x + pulse * 3,
+            pin_y + pulse * 3
+        ),
+        fill=(0, 200, 255, 55)
+    )
+
+    glow = glow.filter(
+        ImageFilter.GaussianBlur(20)
+    )
+
+    frame = Image.alpha_composite(
+        frame.convert("RGBA"),
+        glow
+    ).convert("RGB")
+
+    draw = ImageDraw.Draw(frame)
+
+    # Pulsing rings
     draw.ellipse(
         (
             pin_x - pulse,
@@ -374,131 +715,99 @@ def render_frame(features, meghalaya, frame_number):
             pin_x + pulse,
             pin_y + pulse
         ),
-        outline=HIGHLIGHT,
-        width=4
+        outline=CYAN,
+        width=5
     )
 
     draw.ellipse(
         (
-            pin_x - 9,
-            pin_y - 9,
-            pin_x + 9,
-            pin_y + 9
+            pin_x - 10,
+            pin_y - 10,
+            pin_x + 10,
+            pin_y + 10
         ),
         fill=WHITE
     )
 
-    draw_text(
-        draw,
-        (pin_x + 25, pin_y - 45),
-        "MEGHALAYA",
-        38,
-        WHITE,
-        bold=True
-    )
+    # Bottom information card
+    card = (60, 1515, 1020, 1745)
 
-    # Top heading
-    draw_text(
-        draw,
-        (65, 110),
-        "INDIA  |  NORTHEAST",
-        32,
-        HIGHLIGHT,
-        bold=True
-    )
-
-    draw_text(
-        draw,
-        (65, 175),
-        "MEGHALAYA",
-        76,
-        WHITE,
-        bold=True
-    )
-
-    draw_text(
-        draw,
-        (65, 275),
-        "A CLOSER LOOK AT THE STATE",
-        27,
-        (170, 195, 215)
-    )
-
-    # Location information card
     draw.rounded_rectangle(
-        (55, 1510, 1025, 1695),
-        radius=28,
-        fill=(13, 30, 48),
-        outline=(0, 130, 160),
+        card,
+        radius=30,
+        fill=(12, 28, 46),
+        outline=(0, 145, 190),
         width=3
     )
 
-    draw_text(
-        draw,
-        (90, 1550),
+    draw.text(
+        (95, 1555),
         "LOCATION",
-        25,
-        HIGHLIGHT,
-        bold=True
+        font=get_font(27, True),
+        fill=CYAN
     )
 
-    draw_text(
-        draw,
-        (90, 1600),
+    draw.text(
+        (95, 1605),
         "25.47 N  |  91.37 E",
-        43,
-        WHITE,
-        bold=True
+        font=get_font(43, True),
+        fill=WHITE
     )
 
-    # Branding
-    draw_text(
-        draw,
-        (65, 1800),
+    draw.text(
+        (95, 1670),
+        "MEGHALAYA, INDIA",
+        font=get_font(27),
+        fill=(180, 205, 220)
+    )
+
+    # Attribution
+    draw.text(
+        (60, 1790),
+        "Imagery: NASA GIBS / Blue Marble",
+        font=get_font(20),
+        fill=(170, 190, 210)
+    )
+
+    draw.text(
+        (60, 1835),
+        "BOUNDARY DATA: GEOBOUNDARIES",
+        font=get_font(18, True),
+        fill=(130, 160, 185)
+    )
+
+    draw.text(
+        (770, 1835),
         "BHAVISHYA VLOGS",
-        28,
-        (170, 195, 215),
-        bold=True
+        font=get_font(22, True),
+        fill=CYAN
     )
 
-    draw_text(
-        draw,
-        (790, 1800),
-        "MAP VISUAL",
-        22,
-        HIGHLIGHT,
-        bold=True
-    )
-
-    # IMPORTANT:
-    # Return a NumPy uint8 RGB array for imageio.
+    # Convert to NumPy array
     return np.asarray(
-        image.convert("RGB"),
+        frame.convert("RGB"),
         dtype=np.uint8
     )
 
 
-# ==========================================
-# MAIN VIDEO RENDERER
-# ==========================================
+# ==================================================
+# VIDEO RENDER
+# ==================================================
 
-def render(output_path, geojson_path=DEFAULT_GEOJSON):
+def render(output_path):
 
-    print("Starting Meghalaya map renderer...")
+    print("===================================")
+    print("BHAVISHYA VLOGS CINEMATIC MAP")
+    print("===================================")
 
-    geojson = download_geojson(geojson_path)
-
-    features = geojson["features"]
-
-    meghalaya = find_meghalaya(features)
+    satellite, left, top = build_map()
 
     output = Path(output_path)
+
     output.parent.mkdir(
         parents=True,
         exist_ok=True
     )
-
-    print("Preparing video writer...")
 
     writer = imageio.get_writer(
         str(output),
@@ -513,66 +822,52 @@ def render(output_path, geojson_path=DEFAULT_GEOJSON):
         for frame_number in range(TOTAL_FRAMES):
 
             frame = render_frame(
-                features,
-                meghalaya,
+                satellite,
+                left,
+                top,
                 frame_number
             )
 
-            # frame is already a NumPy uint8 RGB array
             writer.append_data(frame)
 
             if frame_number % 15 == 0:
 
                 print(
-                    f"Rendered {frame_number}/{TOTAL_FRAMES} frames"
+                    f"Rendering: {frame_number}/{TOTAL_FRAMES}"
                 )
 
     finally:
         writer.close()
 
     if not output.exists():
-        raise RuntimeError(
-            "Output video was not created."
-        )
+        raise RuntimeError("Video file was not created.")
 
     if output.stat().st_size < 10000:
-        raise RuntimeError(
-            "Output video is unexpectedly small."
-        )
+        raise RuntimeError("Video file is too small.")
 
-    print("--------------------------------")
-    print("SUCCESS: MAP VIDEO GENERATED")
-    print(f"Video: {output}")
-    print(f"Size: {output.stat().st_size} bytes")
-    print(f"Resolution: {WIDTH}x{HEIGHT}")
+    print("===================================")
+    print("SUCCESS!")
+    print(f"OUTPUT: {output}")
+    print(f"SIZE: {output.stat().st_size} bytes")
+    print(f"RESOLUTION: {WIDTH}x{HEIGHT}")
     print(f"FPS: {FPS}")
-    print(f"Duration: {DURATION} seconds")
-    print("--------------------------------")
+    print(f"DURATION: {DURATION} seconds")
+    print("===================================")
 
 
-# ==========================================
-# ENTRY POINT
-# ==========================================
+# ==================================================
+# MAIN
+# ==================================================
 
 if __name__ == "__main__":
 
-    parser = argparse.ArgumentParser(
-        description="Bhavishya Vlogs Meghalaya Map Renderer"
-    )
+    parser = argparse.ArgumentParser()
 
     parser.add_argument(
         "--output",
         default="output/meghalaya_map.mp4"
     )
 
-    parser.add_argument(
-        "--geojson",
-        default=DEFAULT_GEOJSON
-    )
-
     args = parser.parse_args()
 
-    render(
-        args.output,
-        args.geojson
-    )
+    render(args.output)
